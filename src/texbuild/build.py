@@ -19,6 +19,9 @@ RE_REF = re.compile(r'\\ref\{(\w+\.)?([a-zA-Z0-9_:]+)\}', flags=re.MULTILINE)
 RE_PDF = re.compile(r'(?<!%).*(\\includegraphics|\\quickfig).*\{([\w-]+\.pdf)\}')
 RE_TEX_SUBIMPORTLEVEL = re.compile(r'^\\subimportlevel{(.+)}{(.+)}{(.+)}', flags=re.MULTILINE)
 RE_TEX_INPUT = re.compile(r'^\\input{(.+)}', flags=re.MULTILINE)
+RE_BIBLIOGRAPHY = re.compile(
+        r'^[ \t]*\\(?:bibliography|addbibresource)(?:\[[^\]]*\])?\{([^}]+)\}',
+        flags=re.MULTILINE)
 
 
 @contextlib.contextmanager
@@ -88,6 +91,7 @@ class OutputLayout:
             sources: Set[pathlib.Path],
             build_path: pathlib.Path,
     ) -> 'OutputLayout':
+        """Layout for the given source files (TeX, bibliographies, ...)."""
         directories = [str(normalize(s).parent) for s in sources]
         return cls(
                 root=pathlib.Path(os.path.commonpath(directories)),
@@ -270,6 +274,41 @@ def find_imports(text: str) -> Set[Tuple[str, str]]:
     return imports
 
 
+def find_bibliographies(
+        modules: Set[Module],
+        main_path: pathlib.Path,
+) -> Set[pathlib.Path]:
+    r"""Find the bibliography files named by \bibliography or \addbibresource.
+
+    Names are resolved relative to the main file's directory, because that's
+    where bibtex runs and because \subimport does not adjust bibliography paths.
+    The .bib extension is appended if it's not already there.
+    \bibliography may list several comma-separated names.
+
+    Args:
+        modules: All modules in the document.
+        main_path: Path to the main TeX file.
+
+    Returns a set of paths to the bibliography files that exist. Missing files
+    produce a warning; bibtex will report them too.
+    """
+    bibliographies: Set[pathlib.Path] = set()
+    for module in modules:
+        for names in RE_BIBLIOGRAPHY.findall(module.text):
+            for name in names.split(','):
+                name = name.strip()
+                if not name:
+                    continue
+                if not name.endswith('.bib'):
+                    name += '.bib'
+                path = main_path.parent / name
+                if path.is_file():
+                    bibliographies.add(path)
+                else:
+                    print(f"Warning: bibliography {path} named in {module.path} not found")
+    return bibliographies
+
+
 def get_mangled_text(module: Module, modules: Set[Module]) -> str:
     r"""Mangle text in a module.
 
@@ -318,11 +357,16 @@ def build(
     """
     # 1. Find every TeX file needed to build our document.
     all_paths = find_included_tex_files(main_path)
-    layout = OutputLayout.from_sources(all_paths, build_path)
 
     # 2. Build a Module for each TeX file.
     prefix_pool = PrefixPool()
     modules = {file_to_module(p, prefix_pool.get()) for p in all_paths}
+
+    # The bibliographies may live outside the TeX sources' directories, so
+    # they must be included in the file layout.
+    bibliographies = find_bibliographies(modules, main_path)
+
+    layout = OutputLayout.from_sources(all_paths | bibliographies, build_path)
 
     # 3. Get mangled text for each Module.
     all_texts = {
@@ -345,11 +389,11 @@ def build(
             new_path.parent.mkdir(exist_ok=True, parents=True)
             shutil.copy(path_pdf, new_path)
 
-    # 6. Copy references to the build directory, next to the main file.
-    for file in os.listdir(main_path.parent):
-        if file.endswith(".bib"):
-            source = main_path.parent / file
-            shutil.copy(source, layout.destination(source))
+    # 6. Copy bibliographies to the build directory.
+    for source in bibliographies:
+        destination = layout.destination(source)
+        destination.parent.mkdir(exist_ok=True, parents=True)
+        shutil.copy(source, destination)
 
     return layout.destination(main_path).parent
 
