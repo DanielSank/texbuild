@@ -23,7 +23,7 @@ RE_TEX_INPUT = re.compile(r'^\\input{(.+)}', flags=re.MULTILINE)
 
 @contextlib.contextmanager
 def set_directory(path: pathlib.Path):
-    origin = pathlib.Path()
+    origin = pathlib.Path.cwd()
     try:
         os.chdir(path)
         yield
@@ -34,6 +34,74 @@ def set_directory(path: pathlib.Path):
 def path_from_to(source: pathlib.Path, target: pathlib.Path) -> pathlib.Path:
     """Get relative path from source to target"""
     return pathlib.Path(os.path.relpath(target.absolute(), source.absolute()))
+
+
+def normalize(path: pathlib.Path) -> pathlib.Path:
+    """Absolute path with '..' and '.' collapsed lexically.
+
+    Symlinks are deliberately not resolved. A file reached through a symlinked
+    directory keeps its position relative to the other sources, which is what
+    the relative paths in the TeX sources assume.
+
+    This behavior differs from the OS's interpretation of a path that goes
+    through a symlink and then '..', e.g. 'link/../x'. The build directory
+    contains only real directories, so the lexical interpretation is the one
+    pdflatex sees there.
+
+    Example:
+        Suppose the project has the following files:
+                /root/lib/macros.tex
+                /root/A/Note/main.tex
+                /root/Book/ch/source -> /root/B (symlink)
+
+        From /root/A/Note, ".." is collapsed:
+                normalize(Path("../..'lib/macros.tex")
+                == Path("/root/lib/macros.tex").
+
+        From /root/Book/, the symlink is kept:
+                normalize(Path("ch/source/notes.tex"))
+                == Path("/root/Book/chi/source/notes.tex")
+        whereas Path.resolve() gives /root/B/notes.tex.
+
+        From /root/Book,
+                normalize(Path("ch/source/../x.tex"))
+                == Path("/root/Book/ch/x.tex")
+    """
+    return pathlib.Path(os.path.normpath(os.path.abspath(path)))
+
+
+@attrs.define(frozen=True)
+class OutputLayout:
+    """Maps source files to their locations in the build directory.
+
+    The build directory mirrors the source tree relative to `root`, the
+    deepest directory containing every source file. This keeps all relative
+    paths between sources (e.g. '../../TeX/macros.tex') valid in the build
+    directory, while guaranteeing that nothing is written outside of it.
+    """
+    root: pathlib.Path
+    build_path: pathlib.Path
+
+    @classmethod
+    def from_sources(
+            cls,
+            sources: Set[pathlib.Path],
+            build_path: pathlib.Path,
+    ) -> 'OutputLayout':
+        directories = [str(normalize(s).parent) for s in sources]
+        return cls(
+                root=pathlib.Path(os.path.commonpath(directories)),
+                build_path=normalize(build_path),
+        )
+
+    def destination(self, source: pathlib.Path) -> pathlib.Path:
+        """Where a source file goes in the build directory."""
+        destination = self.build_path / normalize(source).relative_to(self.root)
+        if not destination.is_relative_to(self.build_path):
+            raise ValueError(
+                    f"Refusing to write {destination}, which is outside the "
+                    f"build directory {self.build_path}.")
+        return destination
 
 
 def find_included_tex_files_single_file(
@@ -242,10 +310,15 @@ def get_mangled_text(module: Module, modules: Set[Module]) -> str:
 def build(
         main_path: pathlib.Path,
         build_path: pathlib.Path,
-) -> None:
-    """Perform all steps needed to build the new TeX files."""
+) -> pathlib.Path:
+    """Perform all steps needed to build the new TeX files.
+
+    Returns the directory in the build directory containing the processed
+    main file, i.e. where pdflatex should be run.
+    """
     # 1. Find every TeX file needed to build our document.
     all_paths = find_included_tex_files(main_path)
+    layout = OutputLayout.from_sources(all_paths, build_path)
 
     # 2. Build a Module for each TeX file.
     prefix_pool = PrefixPool()
@@ -259,7 +332,7 @@ def build(
 
     # 4. Write out all mangled text to a build directory.
     for path, text in all_texts.items():
-        outpath = build_path / path
+        outpath = layout.destination(path)
         print(f"Writing to {outpath}")
         outpath.parent.mkdir(exist_ok=True, parents=True)
         outpath.write_text(text)
@@ -268,30 +341,39 @@ def build(
     for module in modules:
         for path_pdf_relative_to_module in module.pdfs:
             path_pdf = module.path.parent / path_pdf_relative_to_module
-            new_path = build_path / path_pdf
+            new_path = layout.destination(path_pdf)
+            new_path.parent.mkdir(exist_ok=True, parents=True)
             shutil.copy(path_pdf, new_path)
 
-    # 6. Copy references to the build directory.
-    files = os.listdir(main_path.parent)
-    for file in files:
+    # 6. Copy references to the build directory, next to the main file.
+    for file in os.listdir(main_path.parent):
         if file.endswith(".bib"):
-            shutil.copy(file, build_path)
+            source = main_path.parent / file
+            shutil.copy(source, layout.destination(source))
+
+    return layout.destination(main_path).parent
 
 
 def main():
     parser = argparse.ArgumentParser(description="Build a TeX document")
     args = parser.parse_args()
-    build_path = pathlib.Path('texbuild-out')
-    build(
+    build_path = normalize(pathlib.Path('texbuild-out'))
+    main_build_dir = build(
             pathlib.Path('main.tex'),
             build_path,
     )
-    with set_directory(build_path):
+    with set_directory(main_build_dir):
         os.system("pdflatex main.tex")
         os.system("pdflatex main.tex")
         os.system("bibtex main.aux")
         os.system("pdflatex main.tex")
         os.system("pdflatex main.tex")
+
+    # The main file may be nested in the build directory (if it includes
+    # files from parent directories), but the result always goes here.
+    pdf = main_build_dir / 'main.pdf'
+    if main_build_dir != build_path and pdf.exists():
+        shutil.copy(pdf, build_path / 'main.pdf')
 
 
 if __name__ == "__main__":
