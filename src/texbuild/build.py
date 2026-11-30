@@ -16,7 +16,18 @@ RE_IMPORTS = re.compile(r'% -- begin imports --\n(.*)% -- end imports --\n', fla
 RE_SINGLE_IMPORT = re.compile(r'% import (.+) as (\w+)')
 RE_EXPORT = re.compile(r'\\label{(.+)} +% export')
 RE_REF = re.compile(r'\\ref\{(\w+\.)?([a-zA-Z0-9_:]+)\}', flags=re.MULTILINE)
-RE_PDF = re.compile(r'(?<!%).*(\\includegraphics|\\quickfig).*\{([\w-]+\.pdf)\}')
+# This next regex matches figure commands:
+#       \includegraphics, \quickfig, \quickwidefig \quickfigcentered,
+# followed by an optional [...] argument, and then any number of {...} arguments
+# before the one with the PDF file name. \s matches newlines, so arguments may
+# be on separate lines. Apply this to text with comments removed
+# (see strip_comments).
+RE_PDF = re.compile(
+        r'\\(?:includegraphics|quick\w*fig\w*)'
+        r'(?:\s*\[[^\]]*\])?'
+        r'(?:\s*\{[^{}]*\})*?'
+        r'\s*\{([\w-]+\.pdf)\}')
+RE_COMMENT = re.compile(r'(?<!\\)%.*')
 RE_TEX_SUBIMPORTLEVEL = re.compile(r'^\\subimportlevel{(.+)}{(.+)}{(.+)}', flags=re.MULTILINE)
 RE_TEX_INPUT = re.compile(r'^\\input{(.+)}', flags=re.MULTILINE)
 RE_BIBLIOGRAPHY = re.compile(
@@ -40,37 +51,8 @@ def path_from_to(source: pathlib.Path, target: pathlib.Path) -> pathlib.Path:
 
 
 def normalize(path: pathlib.Path) -> pathlib.Path:
-    """Absolute path with '..' and '.' collapsed lexically.
-
-    Symlinks are deliberately not resolved. A file reached through a symlinked
-    directory keeps its position relative to the other sources, which is what
-    the relative paths in the TeX sources assume.
-
-    This behavior differs from the OS's interpretation of a path that goes
-    through a symlink and then '..', e.g. 'link/../x'. The build directory
-    contains only real directories, so the lexical interpretation is the one
-    pdflatex sees there.
-
-    Example:
-        Suppose the project has the following files:
-                /root/lib/macros.tex
-                /root/A/Note/main.tex
-                /root/Book/ch/source -> /root/B (symlink)
-
-        From /root/A/Note, ".." is collapsed:
-                normalize(Path("../..'lib/macros.tex")
-                == Path("/root/lib/macros.tex").
-
-        From /root/Book/, the symlink is kept:
-                normalize(Path("ch/source/notes.tex"))
-                == Path("/root/Book/chi/source/notes.tex")
-        whereas Path.resolve() gives /root/B/notes.tex.
-
-        From /root/Book,
-                normalize(Path("ch/source/../x.tex"))
-                == Path("/root/Book/ch/x.tex")
-    """
-    return pathlib.Path(os.path.normpath(os.path.abspath(path)))
+    """Absolute path to the file, with '..' and symlinks resolved."""
+    return path.resolve()
 
 
 @attrs.define(frozen=True)
@@ -108,6 +90,25 @@ class OutputLayout:
         return destination
 
 
+def strip_comments(text: str) -> str:
+    r"""Remove TeX comments: from an unescaped '%' to the end of the line."""
+    return RE_COMMENT.sub('', text)
+
+
+def resolve_tex_extension(path: pathlib.Path) -> pathlib.Path:
+    r"""Add '.tex' to an included path the way TeX does.
+
+    TeX's \input{foo} reads foo.tex if it exists, and otherwise foo. We mirror
+    that so that includes may omit the extension.
+    """
+    if path.name.endswith('.tex'):
+        return path
+    with_extension = path.with_name(path.name + '.tex')
+    if with_extension.is_file():
+        return with_extension
+    return path
+
+
 def find_included_tex_files_single_file(
         file: pathlib.Path,
 ) -> Set[pathlib.Path]:
@@ -124,10 +125,10 @@ def find_included_tex_files_single_file(
 
     result = RE_TEX_SUBIMPORTLEVEL.findall(text)
     for directory, filename, _ in result:
-        paths.add(file.parent / directory / filename)
+        paths.add(resolve_tex_extension(file.parent / directory / filename))
 
     for filepath in RE_TEX_INPUT.findall(text):
-        paths.add(file.parent / filepath)
+        paths.add(resolve_tex_extension(file.parent / filepath))
 
     return paths
 
@@ -234,7 +235,7 @@ def file_to_module(
     with open(file.resolve(), 'r') as infile:
         text = infile.read()
     exports = frozenset(Export(label=l) for l in RE_EXPORT.findall(text))
-    pdfs = frozenset(x for (_, x) in RE_PDF.findall(text))
+    pdfs = frozenset(RE_PDF.findall(strip_comments(text)))
     
     def replace(matcher) -> str:
         if matcher is None:
