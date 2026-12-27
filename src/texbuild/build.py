@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 
+from dataclasses import dataclass
 from typing import Dict, FrozenSet, Set, Tuple
 
 import argparse
 import contextlib
 import os
 import pathlib
+import random
 import re
 import shutil
-
-import attrs
 
 
 RE_IMPORTS = re.compile(r'% -- begin imports --\n(.*)% -- end imports --\n', flags=re.DOTALL | re.MULTILINE)
@@ -55,7 +55,7 @@ def normalize(path: pathlib.Path) -> pathlib.Path:
     return path.resolve()
 
 
-@attrs.define(frozen=True)
+@dataclass(frozen=True)
 class OutputLayout:
     """Maps source files to their locations in the build directory.
 
@@ -183,23 +183,19 @@ class PrefixPool:
         self.prefixes: Set[str] = set()
 
     def get(self) -> str:
-        import numpy as np
-        # TODO: Remove dependence on numpy
-        r = '0'  # Mollify the typechecker
-        while 1:
-            r = str(int(10**10 * np.random.random()))[0:10]
-            if not r in self.prefixes:
-                break
-        self.prefixes.add(r)
-        return r
+        while True:
+            prefix = str(random.randrange(10**10))
+            if prefix not in self.prefixes:
+                self.prefixes.add(prefix)
+                return prefix
 
 
-@attrs.define(frozen=True)
+@dataclass(frozen=True)
 class Export:
     label: str
 
 
-@attrs.define(frozen=True)
+@dataclass(frozen=True)
 class Module:
     """A single TeX file.
 
